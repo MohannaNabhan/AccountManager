@@ -6,6 +6,7 @@ import fs from 'fs'
 import crypto from 'crypto'
 import http from 'http'
 import url from 'url'
+import { MongoClient } from 'mongodb'
 
 // Global variables
 let mainWindow = null
@@ -475,6 +476,7 @@ app.whenReady().then(() => {
   createWindow()
   createTray()
   createHttpServer()
+  startCloudAutoSync()
 
   // Configure auto start in production
   if (!is.dev) {
@@ -501,6 +503,7 @@ app.on('window-all-closed', () => {
 // Clean up tray before quitting
 app.on('before-quit', () => {
   app.isQuiting = true
+  stopCloudAutoSync()
   if (tray) {
     tray.destroy()
   }
@@ -524,7 +527,7 @@ try {
   fs.mkdirSync(dbFolder, { recursive: true })
 } catch {}
 const dbPath = path.join(dbFolder, 'config')
-const db = new Database(dbPath)
+let db = new Database(dbPath)
 
 try {
   db.exec(`
@@ -534,6 +537,21 @@ try {
   )
 `)
 } catch (error) {}
+
+function reopenDatabase() {
+  try {
+    db?.close()
+  } catch {}
+  db = new Database(dbPath)
+  try {
+    db.exec(`
+  CREATE TABLE IF NOT EXISTS app_storage (
+    key TEXT PRIMARY KEY,
+    value TEXT
+  )
+`)
+  } catch {}
+}
 
 // Vault state (in-memory)
 let vaultKeys = new Map() // profileId -> Buffer
@@ -609,6 +627,548 @@ function isReservedKey(key) {
     key === 'vault_current_profile' ||
     key === 'vault_stats'
   )
+}
+
+const CLOUD_FULL_DOC_ID = 'accountmanager_config_file'
+const CLOUD_SNAPSHOT_MS = 24 * 60 * 60 * 1000
+const CLOUD_SNAPSHOT_KEEP = 60
+const CLOUD_INTERVAL_OPTIONS = new Set([0, 60000, 300000, 900000, 1800000, 3600000])
+const CLOUD_MAX_FILE_BYTES = 15 * 1024 * 1024
+const cloudConfigPath = path.join(dbFolder, 'cloud.json')
+let cloudAutoSyncTimer = null
+let cloudSyncInProgress = false
+
+function defaultCloudConfig() {
+  return { mongoUrl: '', lastSyncedAt: null, intervalMs: 0 }
+}
+
+function migrateCloudConfigFromDb() {
+  try {
+    const urlRow = db.prepare(`SELECT value FROM app_storage WHERE key = 'cloud_mongo_url'`).get()
+    const syncRow = db
+      .prepare(`SELECT value FROM app_storage WHERE key = 'cloud_last_synced_at'`)
+      .get()
+    const intervalRow = db
+      .prepare(`SELECT value FROM app_storage WHERE key = 'cloud_sync_interval'`)
+      .get()
+    if (!urlRow && !syncRow && !intervalRow) return null
+
+    let intervalMs = 0
+    if (intervalRow) {
+      try {
+        const parsed = JSON.parse(intervalRow.value)
+        intervalMs = CLOUD_INTERVAL_OPTIONS.has(parsed) ? parsed : 0
+      } catch {}
+    }
+
+    const migrated = {
+      mongoUrl: urlRow ? JSON.parse(urlRow.value) : '',
+      lastSyncedAt: syncRow ? JSON.parse(syncRow.value) : null,
+      intervalMs
+    }
+
+    db.prepare(
+      `DELETE FROM app_storage WHERE key IN ('cloud_mongo_url', 'cloud_last_synced_at', 'cloud_sync_interval')`
+    ).run()
+
+    return migrated
+  } catch {
+    return null
+  }
+}
+
+function getCloudConfig() {
+  try {
+    if (fs.existsSync(cloudConfigPath)) {
+      const parsed = JSON.parse(fs.readFileSync(cloudConfigPath, 'utf8'))
+      const intervalMs = CLOUD_INTERVAL_OPTIONS.has(Number(parsed?.intervalMs))
+        ? Number(parsed.intervalMs)
+        : 0
+      return {
+        mongoUrl: typeof parsed?.mongoUrl === 'string' ? parsed.mongoUrl : '',
+        lastSyncedAt: parsed?.lastSyncedAt ?? null,
+        intervalMs
+      }
+    }
+
+    const migrated = migrateCloudConfigFromDb()
+    if (migrated) {
+      fs.writeFileSync(cloudConfigPath, JSON.stringify(migrated, null, 2), 'utf8')
+      return migrated
+    }
+  } catch (err) {
+    console.error('getCloudConfig error:', err)
+  }
+  return defaultCloudConfig()
+}
+
+function saveCloudConfig({ mongoUrl, lastSyncedAt, intervalMs }) {
+  const current = getCloudConfig()
+  const next = {
+    mongoUrl: typeof mongoUrl === 'string' ? mongoUrl : current.mongoUrl,
+    lastSyncedAt: lastSyncedAt != null ? lastSyncedAt : current.lastSyncedAt,
+    intervalMs:
+      intervalMs != null
+        ? CLOUD_INTERVAL_OPTIONS.has(Number(intervalMs))
+          ? Number(intervalMs)
+          : current.intervalMs
+        : current.intervalMs
+  }
+  try {
+    fs.mkdirSync(dbFolder, { recursive: true })
+    fs.writeFileSync(cloudConfigPath, JSON.stringify(next, null, 2), 'utf8')
+  } catch (err) {
+    console.error('saveCloudConfig error:', err)
+  }
+  // Limpia restos viejos dentro de config si aún existieran
+  try {
+    db.prepare(
+      `DELETE FROM app_storage WHERE key IN ('cloud_mongo_url', 'cloud_last_synced_at', 'cloud_sync_interval')`
+    ).run()
+  } catch {}
+  return next
+}
+
+function readConfigFileBuffer() {
+  // Copia exacta byte a byte del archivo en disco (sin backup/compactación)
+  try {
+    db.pragma('wal_checkpoint(TRUNCATE)')
+  } catch {}
+  if (!fs.existsSync(dbPath)) {
+    return null
+  }
+  return fs.readFileSync(dbPath)
+}
+
+function restoreConfigFileBuffer(fileBuffer) {
+  const buffer = toNodeBuffer(fileBuffer)
+  if (!buffer?.length) {
+    throw new Error('Buffer de config vacío')
+  }
+
+  // Reemplaza el archivo literal; cloud.json no se toca
+  try {
+    db.close()
+  } catch {}
+
+  for (const suffix of ['-wal', '-shm']) {
+    try {
+      fs.unlinkSync(dbPath + suffix)
+    } catch {}
+  }
+
+  fs.writeFileSync(dbPath, buffer)
+  reopenDatabase()
+  currentProfile = getCurrentProfile()
+  vaultKeys.clear()
+}
+
+function stopCloudAutoSync() {
+  if (cloudAutoSyncTimer) {
+    clearInterval(cloudAutoSyncTimer)
+    cloudAutoSyncTimer = null
+  }
+}
+
+function startCloudAutoSync() {
+  stopCloudAutoSync()
+  const { mongoUrl, intervalMs } = getCloudConfig()
+  if (!mongoUrl || !intervalMs || intervalMs <= 0) return
+
+  cloudAutoSyncTimer = setInterval(async () => {
+    if (cloudSyncInProgress) return
+    const cfg = getCloudConfig()
+    if (!cfg.mongoUrl || !cfg.intervalMs) return
+    cloudSyncInProgress = true
+    try {
+      const res = await syncWithMongo(cfg.mongoUrl)
+      if (!res?.ok) {
+        console.error('cloud auto-sync failed:', res?.error)
+      }
+    } catch (err) {
+      console.error('cloud auto-sync error:', err)
+    } finally {
+      cloudSyncInProgress = false
+    }
+  }, intervalMs)
+}
+
+function resolveMongoDbName(mongoUrl) {
+  let dbName = 'accountmanager'
+  try {
+    const parsed = new URL(mongoUrl.replace(/^mongodb\+srv/, 'https').replace(/^mongodb/, 'http'))
+    if (parsed.pathname && parsed.pathname.length > 1) {
+      dbName = decodeURIComponent(parsed.pathname.slice(1).split('/')[0]) || dbName
+    }
+  } catch {}
+  return dbName
+}
+
+function validateMongoUrl(mongoUrl) {
+  const trimmed = String(mongoUrl || '').trim()
+  if (!trimmed) return { ok: false, error: 'URL de MongoDB vacía' }
+  if (!/^mongodb(\+srv)?:\/\//i.test(trimmed)) {
+    return {
+      ok: false,
+      error: 'La URL debe empezar por mongodb:// o mongodb+srv://'
+    }
+  }
+  try {
+    const normalized = trimmed.replace(/^mongodb\+srv/i, 'https').replace(/^mongodb/i, 'http')
+    const parsed = new URL(normalized)
+    if (!parsed.hostname) {
+      return {
+        ok: false,
+        error: 'Falta el host. Ejemplo: mongodb://usuario:clave@IP:PUERTO/accountmanager'
+      }
+    }
+  } catch {
+    return {
+      ok: false,
+      error: 'URL inválida. Formato: mongodb://usuario:clave@host:puerto/accountmanager'
+    }
+  }
+  return { ok: true }
+}
+
+function createMongoClient(mongoUrl) {
+  const options = {
+    serverSelectionTimeoutMS: 15000,
+    connectTimeoutMS: 15000,
+    socketTimeoutMS: 45000
+  }
+  // Servidor único por IP:puerto (no Atlas SRV)
+  if (/^mongodb:\/\//i.test(mongoUrl) && !/mongodb\+srv/i.test(mongoUrl)) {
+    options.directConnection = true
+  }
+  return new MongoClient(mongoUrl, options)
+}
+
+function formatMongoError(err) {
+  const msg = String(err?.message || err || '')
+  if (/timed out|Server selection/i.test(msg)) {
+    return (
+      'No se pudo conectar al servidor MongoDB (timeout). ' +
+      'Revisa que la IP/puerto estén abiertos, MongoDB escuche en esa interfaz y la URL sea ' +
+      'mongodb://usuario:clave@host:puerto/accountmanager'
+    )
+  }
+  if (/ECONNREFUSED/i.test(msg)) {
+    return 'Conexión rechazada: MongoDB no está escuchando en ese host/puerto.'
+  }
+  if (/Authentication failed|bad auth|SCRAM/i.test(msg)) {
+    return 'Autenticación fallida: usuario o contraseña incorrectos.'
+  }
+  if (/ENOTFOUND|getaddrinfo/i.test(msg)) {
+    return 'No se resolvió el host de MongoDB. Revisa la URL.'
+  }
+  return msg
+}
+
+function toNodeBuffer(data) {
+  if (!data) return null
+  if (Buffer.isBuffer(data)) return data
+  if (data.buffer) return Buffer.from(data.buffer)
+  try {
+    return Buffer.from(data)
+  } catch {
+    return null
+  }
+}
+
+function localVaultExists() {
+  try {
+    const row = db.prepare(`SELECT value FROM app_storage WHERE key = 'vault_profiles'`).get()
+    const profiles = row ? JSON.parse(row.value) : []
+    if (Array.isArray(profiles) && profiles.length > 0) {
+      for (const p of profiles) {
+        if (p?.id && readVaultMeta(p.id)) return true
+      }
+      return true
+    }
+    const cur = getCurrentProfile()
+    return !!readVaultMeta(cur)
+  } catch {
+    return false
+  }
+}
+
+function inspectConfigBuffer(fileBuffer) {
+  const buffer = toNodeBuffer(fileBuffer)
+  if (!buffer?.length) return { hasVault: false, profiles: [], size: 0 }
+
+  const tempPath = path.join(
+    app.getPath('temp'),
+    `accountmanager-config-inspect-${process.pid}-${Date.now()}.db`
+  )
+  fs.writeFileSync(tempPath, buffer)
+  let inspectDb = null
+  try {
+    inspectDb = new Database(tempPath, { readonly: true, fileMustExist: true })
+    const row = inspectDb.prepare(`SELECT value FROM app_storage WHERE key = 'vault_profiles'`).get()
+    let profiles = []
+    try {
+      profiles = row ? JSON.parse(row.value) : []
+    } catch {
+      profiles = []
+    }
+    if (!Array.isArray(profiles)) profiles = []
+    const meta = inspectDb
+      .prepare(`SELECT key FROM app_storage WHERE key = 'vault_meta' OR key LIKE 'vault_meta:%' LIMIT 1`)
+      .get()
+    return {
+      hasVault: !!(meta || profiles.length > 0),
+      profiles,
+      size: buffer.length
+    }
+  } catch (err) {
+    console.error('inspectConfigBuffer error:', err)
+    return { hasVault: false, profiles: [], size: buffer.length }
+  } finally {
+    try {
+      inspectDb?.close()
+    } catch {}
+    try {
+      fs.unlinkSync(tempPath)
+    } catch {}
+  }
+}
+
+async function findLatestSnapshot(col) {
+  const latest = await col
+    .find({ kind: 'sqlite_config_file', data: { $exists: true } })
+    .sort({ createdAt: -1, syncedAt: -1 })
+    .limit(1)
+    .next()
+  if (latest) return latest
+  // Compatibilidad con el documento único anterior
+  return col.findOne({ _id: CLOUD_FULL_DOC_ID })
+}
+
+function makeSnapshotId(date = new Date()) {
+  const stamp = date.toISOString().replace(/[:.]/g, '-').slice(0, 19) // 2026-08-27T04-26-05
+  return `config_${stamp}`
+}
+
+async function saveSnapshotExact(col, fileBuffer, { createdAt } = {}) {
+  const now = Date.now()
+  const latest = await findLatestSnapshot(col)
+  const latestCreated = latest?.createdAt || latest?.syncedAt || 0
+  const within24h = latest && latestCreated && now - latestCreated < CLOUD_SNAPSHOT_MS
+
+  let docId
+  let isNew = false
+  let snapshotCreatedAt
+
+  if (within24h) {
+    // Mismo archivo del periodo actual (< 24h): actualizar in-place
+    docId = latest._id
+    snapshotCreatedAt = latestCreated
+  } else {
+    // Han pasado 24h (o no hay snapshot): crear archivo nuevo con nueva fecha
+    isNew = true
+    snapshotCreatedAt = createdAt || now
+    docId = makeSnapshotId(new Date(snapshotCreatedAt))
+  }
+
+  await col.updateOne(
+    { _id: docId },
+    {
+      $set: {
+        kind: 'sqlite_config_file',
+        filename: 'config',
+        sourcePath: dbPath,
+        contentType: 'application/x-sqlite3',
+        data: fileBuffer,
+        size: fileBuffer.length,
+        syncedAt: now,
+        createdAt: snapshotCreatedAt,
+        dayKey: new Date(snapshotCreatedAt).toISOString().slice(0, 10)
+      }
+    },
+    { upsert: true }
+  )
+
+  // Puntero al último snapshot (para restore rápido)
+  await col.updateOne(
+    { _id: 'accountmanager_config_latest' },
+    {
+      $set: {
+        kind: 'sqlite_config_pointer',
+        snapshotId: docId,
+        size: fileBuffer.length,
+        syncedAt: now,
+        createdAt: snapshotCreatedAt
+      }
+    },
+    { upsert: true }
+  )
+
+  // Limitar historial (conserva los más recientes)
+  const old = await col
+    .find({ kind: 'sqlite_config_file' })
+    .sort({ createdAt: -1 })
+    .skip(CLOUD_SNAPSHOT_KEEP)
+    .project({ _id: 1 })
+    .toArray()
+  if (old.length) {
+    await col.deleteMany({ _id: { $in: old.map((d) => d._id) } })
+  }
+
+  return {
+    docId,
+    isNew,
+    createdAt: snapshotCreatedAt,
+    syncedAt: now,
+    size: fileBuffer.length
+  }
+}
+
+async function syncWithMongo(mongoUrl) {
+  const check = validateMongoUrl(mongoUrl)
+  if (!check.ok) return check
+
+  const client = createMongoClient(mongoUrl.trim())
+  try {
+    await client.connect()
+    const mongoDb = client.db(resolveMongoDbName(mongoUrl))
+    const col = mongoDb.collection('accountmanager_files')
+    const remoteDoc = await findLatestSnapshot(col)
+    const localSyncedAt = getCloudConfig().lastSyncedAt || 0
+    const remoteSyncedAt = remoteDoc?.syncedAt || 0
+    const remoteBuffer = toNodeBuffer(remoteDoc?.data)
+    const remoteInfo = remoteBuffer
+      ? inspectConfigBuffer(remoteBuffer)
+      : { hasVault: false, profiles: [], size: 0 }
+    const localHasVault = localVaultExists()
+
+    let appliedRemote = false
+
+    const remoteMuchLarger =
+      remoteInfo.size > 0 &&
+      remoteInfo.size >= 50 * 1024 &&
+      (!localHasVault ||
+        remoteInfo.size > (fs.existsSync(dbPath) ? fs.statSync(dbPath).size * 1.25 : 0))
+
+    const shouldRestore =
+      !!remoteBuffer &&
+      remoteInfo.hasVault &&
+      (!localHasVault || remoteSyncedAt > localSyncedAt || (remoteMuchLarger && !localHasVault))
+
+    if (shouldRestore) {
+      restoreConfigFileBuffer(remoteBuffer)
+      appliedRemote = true
+    }
+
+    if (!localVaultExists() && remoteInfo.hasVault && !appliedRemote) {
+      restoreConfigFileBuffer(remoteBuffer)
+      appliedRemote = true
+    }
+
+    const fileBuffer = readConfigFileBuffer()
+    if (!fileBuffer?.length) {
+      return { ok: false, error: 'No se pudo leer C:\\AccountManager\\config' }
+    }
+    if (fileBuffer.length > CLOUD_MAX_FILE_BYTES) {
+      return {
+        ok: false,
+        error: `El archivo config supera el límite de MongoDB (${Math.round(CLOUD_MAX_FILE_BYTES / (1024 * 1024))}MB)`
+      }
+    }
+
+    if (!localVaultExists() && !remoteInfo.hasVault) {
+      const saved = await saveSnapshotExact(col, fileBuffer)
+      saveCloudConfig({ mongoUrl: mongoUrl.trim(), lastSyncedAt: saved.syncedAt })
+      return {
+        ok: true,
+        size: saved.size,
+        sourcePath: dbPath,
+        appliedRemote: false,
+        emptyLocalAndRemote: true,
+        snapshotId: saved.docId,
+        snapshotNew: saved.isNew,
+        lastSyncedAt: saved.syncedAt,
+        warning:
+          'No hay perfiles en local ni en MongoDB. Configura el vault aquí o sincroniza primero desde el PC que tiene los datos.'
+      }
+    }
+
+    // No subir un config más pequeño encima si el remoto es mayor y no restauramos aún
+    if (
+      remoteInfo.hasVault &&
+      remoteInfo.size > fileBuffer.length &&
+      remoteSyncedAt >= localSyncedAt &&
+      !appliedRemote
+    ) {
+      restoreConfigFileBuffer(remoteBuffer)
+      appliedRemote = true
+      saveCloudConfig({ mongoUrl: mongoUrl.trim(), lastSyncedAt: remoteSyncedAt })
+      BrowserWindow.getAllWindows().forEach((win) => {
+        win.webContents.send('cloud:restored', { lastSyncedAt: remoteSyncedAt, reload: true })
+      })
+      setTimeout(() => {
+        BrowserWindow.getAllWindows().forEach((win) => {
+          if (!win.isDestroyed()) win.reload()
+        })
+      }, 400)
+      return {
+        ok: true,
+        size: remoteInfo.size,
+        sourcePath: dbPath,
+        appliedRemote: true,
+        lastSyncedAt: remoteSyncedAt,
+        warning: `Se restauró el backup remoto más grande (${remoteInfo.size} bytes).`
+      }
+    }
+
+    const saved = await saveSnapshotExact(col, fileBuffer)
+    saveCloudConfig({ mongoUrl: mongoUrl.trim(), lastSyncedAt: saved.syncedAt })
+
+    BrowserWindow.getAllWindows().forEach((win) => {
+      win.webContents.send('storage:updated', { key: 'projects' })
+      win.webContents.send('storage:updated', { key: 'accounts' })
+      win.webContents.send('storage:updated', { key: 'notes' })
+      win.webContents.send('storage:updated', { key: 'vault_profiles' })
+      win.webContents.send('storage:updated', { key: 'vault_current_profile' })
+      win.webContents.send('cloud:synced', {
+        lastSyncedAt: saved.syncedAt,
+        ok: true,
+        appliedRemote,
+        size: saved.size,
+        snapshotId: saved.docId,
+        snapshotNew: saved.isNew
+      })
+      if (appliedRemote) {
+        win.webContents.send('cloud:restored', { lastSyncedAt: saved.syncedAt, reload: true })
+      }
+    })
+
+    if (appliedRemote) {
+      setTimeout(() => {
+        BrowserWindow.getAllWindows().forEach((win) => {
+          if (!win.isDestroyed()) win.reload()
+        })
+      }, 400)
+    }
+
+    return {
+      ok: true,
+      size: saved.size,
+      sourcePath: dbPath,
+      appliedRemote,
+      lastSyncedAt: saved.syncedAt,
+      snapshotId: saved.docId,
+      snapshotNew: saved.isNew,
+      profiles: appliedRemote ? remoteInfo.profiles?.length || 0 : undefined
+    }
+  } catch (err) {
+    console.error('cloud sync error:', err)
+    return { ok: false, error: formatMongoError(err) }
+  } finally {
+    try {
+      await client.close()
+    } catch {}
+  }
 }
 
 function nsKey(key) {
@@ -1455,5 +2015,37 @@ ipcMain.handle('import:executeLegacy', async (_e, { profileId }) => {
     return { ok: true, projectsAdded, accountsAdded }
   } catch (err) {
     return { ok: false, error: String(err?.message || err) }
+  }
+})
+
+ipcMain.handle('cloud:getConfig', async () => {
+  return getCloudConfig()
+})
+
+ipcMain.handle('cloud:saveConfig', async (_e, payload = {}) => {
+  const mongoUrl = typeof payload.mongoUrl === 'string' ? payload.mongoUrl.trim() : undefined
+  const intervalMs = payload.intervalMs != null ? Number(payload.intervalMs) : undefined
+  saveCloudConfig({ mongoUrl, intervalMs })
+  startCloudAutoSync()
+  return getCloudConfig()
+})
+
+ipcMain.handle('cloud:sync', async (_e, mongoUrl) => {
+  const url =
+    typeof mongoUrl === 'string' && mongoUrl.trim()
+      ? mongoUrl.trim()
+      : getCloudConfig().mongoUrl
+  if (url) {
+    saveCloudConfig({ mongoUrl: url })
+    startCloudAutoSync()
+  }
+  if (cloudSyncInProgress) {
+    return { ok: false, error: 'Ya hay una sincronización en curso' }
+  }
+  cloudSyncInProgress = true
+  try {
+    return await syncWithMongo(url)
+  } finally {
+    cloudSyncInProgress = false
   }
 })

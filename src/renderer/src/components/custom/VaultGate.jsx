@@ -26,38 +26,55 @@ export default function VaultGate({ children }) {
 
   useEffect(() => {
     let mounted = true
-      ; (async () => {
-        try {
-          if (!window.api?.vault) {
-            console.warn('Vault API not available')
-            if (mounted) {
-              setStatus({ hasVault: false, locked: false, currentProfile: 'default', profiles: [] })
-              setMode('setup')
-            }
-            return
-          }
-
-          const st = await window.api.vault.status()
-          const profRes = await window.api.vault.profiles.list()
-          const profiles = profRes?.profiles || []
-          const cur = st?.currentProfile || profRes?.currentProfile || 'default'
-          if (mounted) {
-            setStatus({ hasVault: !!st?.hasVault, locked: !!st?.locked, currentProfile: cur, profiles })
-            setSelectedProfile(cur)
-            setMode(st?.hasVault ? 'unlock' : 'setup')
-          }
-        } catch (error) {
-          console.error('Error loading vault status:', error)
+    const refreshVaultUi = async () => {
+      try {
+        if (!window.api?.vault) {
           if (mounted) {
             setStatus({ hasVault: false, locked: false, currentProfile: 'default', profiles: [] })
             setMode('setup')
           }
-        } finally {
-          if (mounted) setLoading(false)
+          return
         }
-      })()
+
+        const st = await window.api.vault.status()
+        const profRes = await window.api.vault.profiles.list()
+        const profiles = profRes?.profiles || []
+        const cur = st?.currentProfile || profRes?.currentProfile || 'default'
+        if (mounted) {
+          setStatus({ hasVault: !!st?.hasVault, locked: !!st?.locked, currentProfile: cur, profiles })
+          setSelectedProfile(cur)
+          setMode(st?.hasVault ? 'unlock' : 'setup')
+          setPassword('')
+          setConfirm('')
+        }
+      } catch (error) {
+        console.error('Error loading vault status:', error)
+        if (mounted) {
+          setStatus({ hasVault: false, locked: false, currentProfile: 'default', profiles: [] })
+          setMode('setup')
+        }
+      } finally {
+        if (mounted) setLoading(false)
+      }
+    }
+
+    refreshVaultUi()
+
+    const unsubRestored = window.api?.cloud?.onRestored?.(() => {
+      setLoading(true)
+      refreshVaultUi()
+    })
+    const unsubSynced = window.api?.cloud?.onSynced?.((payload) => {
+      if (payload?.appliedRemote) {
+        setLoading(true)
+        refreshVaultUi()
+      }
+    })
+
     return () => {
       mounted = false
+      unsubRestored?.()
+      unsubSynced?.()
     }
   }, [])
 

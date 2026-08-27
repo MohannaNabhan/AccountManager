@@ -71,6 +71,21 @@ const api = {
     scanLegacy: () => electronAPI.ipcRenderer.invoke('import:scanLegacy'),
     executeLegacy: (profileId) => electronAPI.ipcRenderer.invoke('import:executeLegacy', { profileId }),
     openLegacyFolder: () => electronAPI.ipcRenderer.invoke('import:openLegacyFolder')
+  },
+  cloud: {
+    getConfig: () => electronAPI.ipcRenderer.invoke('cloud:getConfig'),
+    saveConfig: (payload) => electronAPI.ipcRenderer.invoke('cloud:saveConfig', payload),
+    sync: (mongoUrl) => electronAPI.ipcRenderer.invoke('cloud:sync', mongoUrl),
+    onSynced: (callback) => {
+      const handler = (_event, payload) => callback(payload)
+      electronAPI.ipcRenderer.on('cloud:synced', handler)
+      return () => electronAPI.ipcRenderer.removeListener('cloud:synced', handler)
+    },
+    onRestored: (callback) => {
+      const handler = (_event, payload) => callback(payload)
+      electronAPI.ipcRenderer.on('cloud:restored', handler)
+      return () => electronAPI.ipcRenderer.removeListener('cloud:restored', handler)
+    }
   }
 }
 

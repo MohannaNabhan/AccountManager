@@ -1,9 +1,11 @@
 import { useEffect, useState } from 'react'
 import { Button } from '@/components/ui/button'
-import { Github, Minus, Square, Maximize2, X } from 'lucide-react'
+import { Github, Minus, Square, Maximize2, X, Cloud } from 'lucide-react'
+import CloudSyncDialog from '@/components/custom/CloudSyncDialog'
 
 export default function WindowFrame({ children }) {
   const [isMaximized, setIsMaximized] = useState(false)
+  const [cloudOpen, setCloudOpen] = useState(false)
 
   useEffect(() => {
     ; (async () => {
@@ -32,6 +34,16 @@ export default function WindowFrame({ children }) {
             aria-label="GitHub"
             onClick={() => window.api.links.openExternal('https://github.com/MohannaNabhan')}
           />
+          <Button
+            variant="outline"
+            size="sm"
+            className="_no_move h-7 gap-1.5 px-2.5 text-xs font-semibold tracking-wide"
+            aria-label="Cloud"
+            onClick={() => setCloudOpen(true)}
+          >
+            <Cloud className="size-3.5" />
+            CLOUD
+          </Button>
         </div>
         <div className="ml-auto flex items-center gap-1 h-full _no_move">
           <Button
@@ -63,6 +75,7 @@ export default function WindowFrame({ children }) {
         </div>
       </div>
       <div className="  relative">{children}</div>
+      <CloudSyncDialog open={cloudOpen} onOpenChange={setCloudOpen} />
     </div>
   )
 }
