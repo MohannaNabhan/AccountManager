@@ -87,6 +87,8 @@ import {
 } from '@tanstack/react-table'
 import ContentScroll from '@/components/custom/ContentScroll'
 import EditAccountDialog from '@/components/custom/EditAccountDialog'
+import { TotpCode, TotpCopyButton, TwoFactorFields } from '@/components/custom/TotpFields'
+import DiscordUnlinkLimit from '@/components/custom/DiscordUnlinkLimit'
 import { toast } from 'sonner'
 
 const schema = z.object({
@@ -96,7 +98,9 @@ const schema = z.object({
   username: z.string().optional(),
   password: z.string().optional(),
   note: z.string().optional(),
-  links: z.array(z.string()).optional()
+  links: z.array(z.string()).optional(),
+  totpEnabled: z.boolean().optional(),
+  totpSecret: z.string().optional()
 })
 
 const FIELD_LABELS = {
@@ -105,7 +109,8 @@ const FIELD_LABELS = {
   username: 'Username',
   password: 'Password',
   note: 'Note',
-  links: 'Links'
+  links: 'Links',
+  totpSecret: '2FA'
 }
 
 function preview(value = '', max = 20) {
@@ -388,6 +393,17 @@ export default function ProjectAccounts() {
       }
     },
     {
+      id: 'totp',
+      header: '2FA',
+      cell: ({ row }) => {
+        const account = row.original
+        if (!account.totpEnabled || !account.totpSecret) {
+          return <span className="text-muted-foreground text-xs">none</span>
+        }
+        return <TotpCopyButton secret={account.totpSecret} />
+      }
+    },
+    {
       accessorKey: 'note',
       header: 'Note',
       cell: ({ row }) => <ViewNoteButton note={row.getValue('note') || ''} />
@@ -559,7 +575,7 @@ export default function ProjectAccounts() {
 function CreateAccountButton({ projectId, onCreated }) {
   const form = useForm({
     resolver: zodResolver(schema),
-    defaultValues: { name: '', username: '', email: '', password: '', note: '', links: [] }
+    defaultValues: { name: '', username: '', email: '', password: '', note: '', links: [], totpEnabled: false, totpSecret: '' }
   })
   const [createOpen, setCreateOpen] = useState(false)
   const [pwSettings, setPwSettings] = useState({
@@ -621,6 +637,8 @@ function CreateAccountButton({ projectId, onCreated }) {
     const account = {
       ...values,
       links: nextLinks,
+      totpEnabled: !!values.totpEnabled,
+      totpSecret: values.totpEnabled ? (values.totpSecret || '').trim() : '',
       id: crypto.randomUUID(),
       createdAt: Date.now(),
       projectId
@@ -628,7 +646,7 @@ function CreateAccountButton({ projectId, onCreated }) {
     await saveAccount(account, { source: 'create' })
     onCreated?.(account)
     // Reset form
-    form.reset({ name: '', username: '', email: '', password: '', note: '', links: [] })
+    form.reset({ name: '', username: '', email: '', password: '', note: '', links: [], totpEnabled: false, totpSecret: '' })
     setNewLink('')
     setCreateOpen(false)
   }
@@ -1039,6 +1057,7 @@ function CreateAccountButton({ projectId, onCreated }) {
             )}
           </div>
           <div className="grid gap-2">
+            <TwoFactorFields form={form} id="totp-create" />
             <Label>Notas</Label>
             <Textarea
               placeholder="Notas (opcional)"
@@ -1077,6 +1096,7 @@ function AccountDetails({ account }) {
           {showAll ? 'Ocultar valores' : 'Ver valores'}
         </Button>
       </div>
+      <DiscordUnlinkLimit account={account} />
       {Array.isArray(account.links) && account.links.length > 0 && (
         <div className="mt-2">
           <div className="text-sm text-muted-foreground">Links</div>
@@ -1197,6 +1217,7 @@ function AccountDetails({ account }) {
             </div>
           )}
         </div>
+        {account.totpEnabled && account.totpSecret && <TotpCode secret={account.totpSecret} />}
         <div className="flex items-center justify-between">
           <div className="text-sm flex items-center gap-2">
             <span className="text-muted-foreground">Nota:</span>

@@ -110,6 +110,8 @@ import ImportPrompt from '@/components/custom/ImportPrompt'
 import ContentScroll from '@/components/custom/ContentScroll'
 import WindowFrame from '@/components/custom/WindowFrame'
 import EditAccountDialog from '@/components/custom/EditAccountDialog'
+import { TotpCode, TotpCopyButton } from '@/components/custom/TotpFields'
+import DiscordUnlinkLimit from '@/components/custom/DiscordUnlinkLimit'
 import ConnectionStatus from '@/components/ConnectionStatus'
 import { useForm } from 'react-hook-form'
 import { z } from 'zod'
@@ -827,6 +829,17 @@ function SearchResults({ accounts, projects, searchTerm, pwSettings, setPwSettin
       }
     },
     {
+      id: 'totp',
+      header: '2FA',
+      cell: ({ row }) => {
+        const account = row.original
+        if (!account.totpEnabled || !account.totpSecret) {
+          return <span className="text-muted-foreground text-xs">none</span>
+        }
+        return <TotpCopyButton secret={account.totpSecret} />
+      }
+    },
+    {
       accessorKey: 'createdAt',
       header: ({ column }) => (
         <Button variant="ghost" onClick={() => column.toggleSorting(column.getIsSorted() === 'asc')}>
@@ -1169,7 +1182,8 @@ const FIELD_LABELS = {
   username: 'Usuario',
   password: 'Contraseña',
   note: 'Nota',
-  links: 'Links'
+  links: 'Links',
+  totpSecret: '2FA'
 }
 
 function preview(value = '', max = 20) {
@@ -1279,6 +1293,7 @@ function AccountDetails({ account }) {
           {showAll ? 'Ocultar valores' : 'Ver valores'}
         </Button>
       </div>
+      <DiscordUnlinkLimit account={account} />
       {Array.isArray(account.links) && account.links.length > 0 && (
         <div className="mt-2">
           <div className="text-sm text-muted-foreground">Links</div>
@@ -1399,6 +1414,7 @@ function AccountDetails({ account }) {
             </div>
           )}
         </div>
+        {account.totpEnabled && account.totpSecret && <TotpCode secret={account.totpSecret} />}
         <div className="flex items-center justify-between">
           <div className="text-sm flex items-center gap-2">
             <span className="text-muted-foreground">Nota:</span>

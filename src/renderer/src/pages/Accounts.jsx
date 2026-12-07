@@ -10,6 +10,7 @@ import { Label } from '@/components/ui/label'
 import { Textarea } from '@/components/ui/textarea'
 import ContentScroll from '@/components/custom/ContentScroll'
 import EditAccountDialog from '@/components/custom/EditAccountDialog'
+import { TwoFactorFields } from '@/components/custom/TotpFields'
 import {
   DropdownMenu,
   DropdownMenuCheckboxItem,
@@ -37,7 +38,9 @@ const schema = z
     name: z.string().min(2, 'Service required'),
     email: z.string().optional(),
     username: z.string().optional(),
-    note: z.string().optional()
+    note: z.string().optional(),
+    totpEnabled: z.boolean().optional(),
+    totpSecret: z.string().optional()
   })
   .superRefine((data, ctx) => {
     const hasAny = !!(data.email && data.email.trim()) || !!(data.username && data.username.trim()) || !!(data.note && data.note.trim())
@@ -411,13 +414,19 @@ function ViewNoteButton({ note = '' }) {
 }
 
 function CreateAccountButton({ onCreated }) {
-  const form = useForm({ resolver: zodResolver(schema), defaultValues: { name: '', email: '', username: '', note: '' } })
+  const form = useForm({ resolver: zodResolver(schema), defaultValues: { name: '', email: '', username: '', note: '', totpEnabled: false, totpSecret: '' } })
   const [open, setOpen] = useState(false)
   const submit = async (values) => {
-    const account = { ...values, id: crypto.randomUUID(), createdAt: Date.now() }
+    const account = {
+      ...values,
+      totpEnabled: !!values.totpEnabled,
+      totpSecret: values.totpEnabled ? (values.totpSecret || '').trim() : '',
+      id: crypto.randomUUID(),
+      createdAt: Date.now()
+    }
     await saveAccount(account, { source: 'crear' })
     onCreated?.(account)
-    form.reset({ name: '', email: '', username: '', note: '' })
+    form.reset({ name: '', email: '', username: '', note: '', totpEnabled: false, totpSecret: '' })
     setOpen(false)
   }
   return (
@@ -436,6 +445,7 @@ function CreateAccountButton({ onCreated }) {
           <Input placeholder="Username (optional)" {...form.register('username')} />
           <Label>Email</Label>
           <Input placeholder="Email (optional)" type="email" {...form.register('email')} />
+          <TwoFactorFields form={form} id="totp-accounts-create" />
           <Label>Note to remember password</Label>
           <Textarea placeholder="Hint or note (optional)" {...form.register('note')} />
           <DialogFooter>

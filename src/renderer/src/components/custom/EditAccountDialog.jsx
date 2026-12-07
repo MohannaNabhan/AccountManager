@@ -30,6 +30,7 @@ import { saveAccount } from '@/services/storage'
 import { getPasswordSettings, savePasswordSettings, generatePassword } from '@/services/passwords'
 import { generateUsername, getUsernameSettings, saveUsernameSettings } from '@/services/usernames'
 import { toast } from 'sonner'
+import { TwoFactorFields } from '@/components/custom/TotpFields'
 
 const schema = z.object({
   id: z.string().optional(),
@@ -38,7 +39,9 @@ const schema = z.object({
   username: z.string().optional(),
   password: z.string().optional(),
   note: z.string().optional(),
-  links: z.array(z.string()).optional()
+  links: z.array(z.string()).optional(),
+  totpEnabled: z.boolean().optional(),
+  totpSecret: z.string().optional()
 })
 
 export default function EditAccountDialog({ 
@@ -82,7 +85,9 @@ export default function EditAccountDialog({
       ...account, 
       username: account?.username || '', 
       note: account?.note || '',
-      links: account?.links || []
+      links: account?.links || [],
+      totpEnabled: !!account?.totpEnabled,
+      totpSecret: account?.totpSecret || ''
     }
   })
 
@@ -100,7 +105,9 @@ export default function EditAccountDialog({
         ...account,
         username: account.username || '',
         note: account.note || '',
-        links: account.links || []
+        links: account.links || [],
+        totpEnabled: !!account.totpEnabled,
+        totpSecret: account.totpSecret || ''
       })
     }
   }, [account, form])
@@ -112,7 +119,9 @@ export default function EditAccountDialog({
         ...account,
         username: account.username || '',
         note: account.note || '',
-        links: account.links || []
+        links: account.links || [],
+        totpEnabled: !!account.totpEnabled,
+        totpSecret: account.totpSecret || ''
       })
       setNewLink('')
       setShowAdvanced(false)
@@ -162,6 +171,8 @@ export default function EditAccountDialog({
       ...account, 
       ...values, 
       links: nextLinks,
+      totpEnabled: !!values.totpEnabled,
+      totpSecret: values.totpEnabled ? (values.totpSecret || '').trim() : '',
       ...(projectId && { projectId })
     }
 
@@ -603,6 +614,8 @@ export default function EditAccountDialog({
               </div>
             </>
           )}
+
+          <TwoFactorFields form={form} id={`totp-${mode}`} />
 
           <div className="grid gap-2">
             <Label>Notas</Label>

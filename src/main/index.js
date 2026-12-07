@@ -12,6 +12,8 @@ import { MongoClient } from 'mongodb'
 let mainWindow = null
 let tray = null
 let httpServer = null
+let cloudAutoSyncTimer = null
+let cloudSyncInProgress = false
 const HTTP_PORT = 8765
 
 // Extension state
@@ -635,8 +637,6 @@ const CLOUD_SNAPSHOT_KEEP = 60
 const CLOUD_INTERVAL_OPTIONS = new Set([0, 60000, 300000, 900000, 1800000, 3600000])
 const CLOUD_MAX_FILE_BYTES = 15 * 1024 * 1024
 const cloudConfigPath = path.join(dbFolder, 'cloud.json')
-let cloudAutoSyncTimer = null
-let cloudSyncInProgress = false
 
 function defaultCloudConfig() {
   return { mongoUrl: '', lastSyncedAt: null, intervalMs: 0 }
