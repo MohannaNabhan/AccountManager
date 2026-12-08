@@ -88,7 +88,6 @@ import {
 import ContentScroll from '@/components/custom/ContentScroll'
 import EditAccountDialog from '@/components/custom/EditAccountDialog'
 import { TotpCode, TotpCopyButton, TwoFactorFields } from '@/components/custom/TotpFields'
-import DiscordUnlinkLimit from '@/components/custom/DiscordUnlinkLimit'
 import { toast } from 'sonner'
 
 const schema = z.object({
@@ -111,6 +110,13 @@ const FIELD_LABELS = {
   note: 'Note',
   links: 'Links',
   totpSecret: '2FA'
+}
+
+const COLUMN_WIDTHS = {
+  select: '40px',
+  totp: '64px',
+  note: '64px',
+  actions: '232px'
 }
 
 function preview(value = '', max = 20) {
@@ -143,8 +149,8 @@ function SensitiveCell({ value = '', masked, label, initialShow = false, showOve
     }
   }
   return (
-    <div className="flex items-center gap-2">
-      <span className="font-mono text-sm truncate max-w-[180px]">{display}</span>
+    <div className="flex items-center gap-1 min-w-0">
+      <span className="font-mono text-sm truncate min-w-0">{display}</span>
       {canCopy && (
         <>
           <Button
@@ -275,10 +281,33 @@ export default function ProjectAccounts() {
   const [pwPopoverOpen, setPwPopoverOpen] = useState(false)
   const [sorting, setSorting] = useState([])
   const [columnFilters, setColumnFilters] = useState([])
-  const [columnVisibility, setColumnVisibility] = useState({})
+  const columnsStorageKey = `project-account-columns:${projectId || 'all'}`
+  const [columnVisibility, setColumnVisibility] = useState(() => {
+    try {
+      const saved = localStorage.getItem(`project-account-columns:${projectId || 'all'}`)
+      return saved ? JSON.parse(saved) : {}
+    } catch {
+      return {}
+    }
+  })
   const [rowSelection, setRowSelection] = useState({})
   const [forceShowCols, setForceShowCols] = useState({ username: false, email: false, password: false, links: false })
   const toggleForce = (key) => setForceShowCols((s) => ({ ...s, [key]: !s[key] }))
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(columnsStorageKey, JSON.stringify(columnVisibility))
+    } catch {}
+  }, [columnVisibility])
+
+  useEffect(() => {
+    try {
+      const saved = localStorage.getItem(columnsStorageKey)
+      setColumnVisibility(saved ? JSON.parse(saved) : {})
+    } catch {
+      setColumnVisibility({})
+    }
+  }, [columnsStorageKey])
 
   useEffect(() => {
     ; (async () => {
@@ -320,7 +349,11 @@ export default function ProjectAccounts() {
     {
       accessorKey: 'name',
       header: 'Service',
-      cell: ({ row }) => <div className="font-medium">{row.getValue('name') || 'none'}</div>
+      cell: ({ row }) => (
+        <div className="font-medium truncate" title={row.getValue('name') || 'none'}>
+          {row.getValue('name') || 'none'}
+        </div>
+      )
     },
     {
       accessorKey: 'username',
@@ -414,10 +447,10 @@ export default function ProjectAccounts() {
       cell: ({ row }) => {
         const a = row.original
         return (
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1">
             <Sheet>
               <SheetTrigger asChild>
-                <Button variant="outline" size="sm">Details</Button>
+                <Button variant="outline" size="sm" className="px-2">Details</Button>
               </SheetTrigger>
               <SheetContent className="duration-50 !max-w-none !w-[670px] px-4">
                 <SheetHeader>
@@ -528,8 +561,13 @@ export default function ProjectAccounts() {
         )}
       </div>
 
-      <ContentScroll mainClass="mt-2 !h-[71%]" className="p-1">
-        <Table>
+      <ContentScroll mainClass="min-h-0 flex-1 !h-auto" className="px-1">
+        <Table className="table-fixed">
+          <colgroup>
+            {table.getVisibleLeafColumns().map((column) => (
+              <col key={column.id} style={COLUMN_WIDTHS[column.id] ? { width: COLUMN_WIDTHS[column.id] } : undefined} />
+            ))}
+          </colgroup>
           <TableHeader>
             {table.getHeaderGroups().map((headerGroup) => (
               <TableRow key={headerGroup.id}>
@@ -1096,7 +1134,6 @@ function AccountDetails({ account }) {
           {showAll ? 'Ocultar valores' : 'Ver valores'}
         </Button>
       </div>
-      <DiscordUnlinkLimit account={account} />
       {Array.isArray(account.links) && account.links.length > 0 && (
         <div className="mt-2">
           <div className="text-sm text-muted-foreground">Links</div>

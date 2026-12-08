@@ -111,7 +111,6 @@ import ContentScroll from '@/components/custom/ContentScroll'
 import WindowFrame from '@/components/custom/WindowFrame'
 import EditAccountDialog from '@/components/custom/EditAccountDialog'
 import { TotpCode, TotpCopyButton } from '@/components/custom/TotpFields'
-import DiscordUnlinkLimit from '@/components/custom/DiscordUnlinkLimit'
 import ConnectionStatus from '@/components/ConnectionStatus'
 import { useForm } from 'react-hook-form'
 import { z } from 'zod'
@@ -323,7 +322,7 @@ export default function SidebarLayout({ children }) {
   return (
     <SidebarProvider>
       <div className="flex flex-col h-screen w-screen _move">
-        <div className="flex flex-1">
+        <div className="flex flex-1 min-h-0 overflow-hidden">
           <Sidebar
             className="mt-10.5 h-[calc(100%-40px)]"
             collapsible={isMobile ? 'mobile' : 'offcanvas'}
@@ -519,7 +518,7 @@ export default function SidebarLayout({ children }) {
               </div>
             </SidebarFooter>
           </Sidebar>
-          <SidebarInset className="flex flex-col overflow-hidden relative h-[calc(94%)] ">
+          <SidebarInset className="flex flex-col overflow-hidden relative h-full min-h-0">
             <ImportPrompt />
             <div className="flex h-14 items-center gap-2 border-b px-3">
               <SidebarTrigger />
@@ -540,8 +539,8 @@ export default function SidebarLayout({ children }) {
                 </div>
               </div>
             </div>
-            <div className="h-[700px] min-h-[700px] _no_move max-h-[700px] p-4 overflow-hidden relative">
-              <div className="h-full w-full overflow-auto pr-4">
+            <div className="flex-1 min-h-0 _no_move px-5 pt-4 pb-6 overflow-hidden relative">
+              <div className="h-full w-full overflow-hidden">
                 {showSearch ? (
                   <SearchResults
                     accounts={filteredAccounts}
@@ -1293,7 +1292,6 @@ function AccountDetails({ account }) {
           {showAll ? 'Ocultar valores' : 'Ver valores'}
         </Button>
       </div>
-      <DiscordUnlinkLimit account={account} />
       {Array.isArray(account.links) && account.links.length > 0 && (
         <div className="mt-2">
           <div className="text-sm text-muted-foreground">Links</div>
