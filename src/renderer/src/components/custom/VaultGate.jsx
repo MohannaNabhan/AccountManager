@@ -61,14 +61,10 @@ export default function VaultGate({ children }) {
     refreshVaultUi()
 
     const unsubRestored = window.api?.cloud?.onRestored?.(() => {
-      setLoading(true)
       refreshVaultUi()
     })
     const unsubSynced = window.api?.cloud?.onSynced?.((payload) => {
-      if (payload?.appliedRemote) {
-        setLoading(true)
-        refreshVaultUi()
-      }
+      if (payload?.appliedRemote) refreshVaultUi()
     })
 
     return () => {

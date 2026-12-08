@@ -60,6 +60,7 @@ export default function CloudSyncDialog({ open, onOpenChange }) {
 
   const persistConfig = async (nextUrl = mongoUrl, nextInterval = intervalMs) => {
     const url = String(nextUrl || '').trim()
+    if (!url) return false
     const interval = Number(nextInterval)
     setSaving(true)
     try {
@@ -115,7 +116,7 @@ export default function CloudSyncDialog({ open, onOpenChange }) {
       if (res?.ok) {
         setLastSyncedAt(res.lastSyncedAt || Date.now())
         if (res.appliedRemote) {
-          toast.success('Config restaurado desde cloud. Elige perfil y desbloquea.')
+          toast.success('Datos actualizados desde el otro equipo. La sesión sigue abierta.')
           onOpenChange(false)
         } else if (res.emptyLocalAndRemote || res.warning) {
           toast.message(res.warning || 'No hay perfiles en cloud todavía.')

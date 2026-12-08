@@ -677,35 +677,48 @@ function migrateCloudConfigFromDb() {
   }
 }
 
-function getCloudConfig() {
-  try {
-    if (fs.existsSync(cloudConfigPath)) {
-      const parsed = JSON.parse(fs.readFileSync(cloudConfigPath, 'utf8'))
-      const intervalMs = CLOUD_INTERVAL_OPTIONS.has(Number(parsed?.intervalMs))
-        ? Number(parsed.intervalMs)
-        : 0
-      return {
-        mongoUrl: typeof parsed?.mongoUrl === 'string' ? parsed.mongoUrl : '',
-        lastSyncedAt: parsed?.lastSyncedAt ?? null,
-        intervalMs
-      }
-    }
+function readCloudConfigFile(filePath) {
+  const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'))
+  const intervalMs = CLOUD_INTERVAL_OPTIONS.has(Number(parsed?.intervalMs))
+    ? Number(parsed.intervalMs)
+    : 0
+  return {
+    mongoUrl: typeof parsed?.mongoUrl === 'string' ? parsed.mongoUrl.trim() : '',
+    lastSyncedAt: parsed?.lastSyncedAt ?? null,
+    intervalMs
+  }
+}
 
+function getCloudConfig() {
+  const candidates = [cloudConfigPath, `${cloudConfigPath}.bak`]
+  for (const filePath of candidates) {
+    try {
+      if (!fs.existsSync(filePath)) continue
+      const config = readCloudConfigFile(filePath)
+      if (config.mongoUrl || filePath === cloudConfigPath) return config
+    } catch (err) {
+      console.error('getCloudConfig error:', filePath, err)
+    }
+  }
+
+  try {
     const migrated = migrateCloudConfigFromDb()
-    if (migrated) {
-      fs.writeFileSync(cloudConfigPath, JSON.stringify(migrated, null, 2), 'utf8')
+    if (migrated?.mongoUrl) {
+      saveCloudConfig(migrated)
       return migrated
     }
   } catch (err) {
-    console.error('getCloudConfig error:', err)
+    console.error('getCloudConfig migrate error:', err)
   }
   return defaultCloudConfig()
 }
 
-function saveCloudConfig({ mongoUrl, lastSyncedAt, intervalMs }) {
+function saveCloudConfig({ mongoUrl, lastSyncedAt, intervalMs, allowEmptyUrl = false }) {
   const current = getCloudConfig()
+  let nextUrl = typeof mongoUrl === 'string' ? mongoUrl.trim() : current.mongoUrl
+  if (!nextUrl && current.mongoUrl && !allowEmptyUrl) nextUrl = current.mongoUrl
   const next = {
-    mongoUrl: typeof mongoUrl === 'string' ? mongoUrl : current.mongoUrl,
+    mongoUrl: nextUrl,
     lastSyncedAt: lastSyncedAt != null ? lastSyncedAt : current.lastSyncedAt,
     intervalMs:
       intervalMs != null
@@ -716,7 +729,15 @@ function saveCloudConfig({ mongoUrl, lastSyncedAt, intervalMs }) {
   }
   try {
     fs.mkdirSync(dbFolder, { recursive: true })
-    fs.writeFileSync(cloudConfigPath, JSON.stringify(next, null, 2), 'utf8')
+    const payload = JSON.stringify(next, null, 2)
+    const tmpPath = `${cloudConfigPath}.tmp`
+    fs.writeFileSync(tmpPath, payload, 'utf8')
+    if (fs.existsSync(cloudConfigPath)) {
+      try {
+        fs.copyFileSync(cloudConfigPath, `${cloudConfigPath}.bak`)
+      } catch {}
+    }
+    fs.renameSync(tmpPath, cloudConfigPath)
   } catch (err) {
     console.error('saveCloudConfig error:', err)
   }
@@ -758,9 +779,18 @@ function restoreConfigFileBuffer(fileBuffer) {
   }
 
   fs.writeFileSync(dbPath, buffer)
+  const keptKeys = new Map(vaultKeys)
+  const prevProfile = currentProfile
   reopenDatabase()
-  currentProfile = getCurrentProfile()
+  currentProfile = getCurrentProfile() || prevProfile
   vaultKeys.clear()
+  for (const [profileId, key] of keptKeys) {
+    const meta = readVaultMeta(profileId)
+    if (!meta?.verifier) continue
+    try {
+      if (decryptText(meta.verifier, key) === 'vault_ok') vaultKeys.set(profileId, key)
+    } catch {}
+  }
 }
 
 function stopCloudAutoSync() {
@@ -1024,6 +1054,19 @@ async function saveSnapshotExact(col, fileBuffer, { createdAt } = {}) {
   }
 }
 
+function notifyCloudDataChanged(extra = {}) {
+  BrowserWindow.getAllWindows().forEach((win) => {
+    if (win.isDestroyed()) return
+    for (const key of ['projects', 'accounts', 'notes', 'vault_profiles', 'vault_current_profile']) {
+      win.webContents.send('storage:updated', { key })
+    }
+    win.webContents.send('cloud:synced', extra)
+    if (extra.appliedRemote) {
+      win.webContents.send('cloud:restored', { lastSyncedAt: extra.lastSyncedAt, reload: false })
+    }
+  })
+}
+
 async function syncWithMongo(mongoUrl) {
   const check = validateMongoUrl(mongoUrl)
   if (!check.ok) return check
@@ -1037,6 +1080,23 @@ async function syncWithMongo(mongoUrl) {
     const localSyncedAt = getCloudConfig().lastSyncedAt || 0
     const remoteSyncedAt = remoteDoc?.syncedAt || 0
     const remoteBuffer = toNodeBuffer(remoteDoc?.data)
+    const localBuffer = readConfigFileBuffer()
+    const sameFile =
+      !!remoteBuffer?.length &&
+      !!localBuffer?.length &&
+      remoteBuffer.equals(localBuffer)
+    if (sameFile) {
+      const syncedAt = Math.max(remoteSyncedAt, localSyncedAt)
+      saveCloudConfig({ mongoUrl: mongoUrl.trim(), lastSyncedAt: syncedAt })
+      return {
+        ok: true,
+        unchanged: true,
+        appliedRemote: false,
+        size: localBuffer.length,
+        lastSyncedAt: syncedAt
+      }
+    }
+
     const remoteInfo = remoteBuffer
       ? inspectConfigBuffer(remoteBuffer)
       : { hasVault: false, profiles: [], size: 0 }
@@ -1103,14 +1163,7 @@ async function syncWithMongo(mongoUrl) {
       restoreConfigFileBuffer(remoteBuffer)
       appliedRemote = true
       saveCloudConfig({ mongoUrl: mongoUrl.trim(), lastSyncedAt: remoteSyncedAt })
-      BrowserWindow.getAllWindows().forEach((win) => {
-        win.webContents.send('cloud:restored', { lastSyncedAt: remoteSyncedAt, reload: true })
-      })
-      setTimeout(() => {
-        BrowserWindow.getAllWindows().forEach((win) => {
-          if (!win.isDestroyed()) win.reload()
-        })
-      }, 400)
+      notifyCloudDataChanged({ lastSyncedAt: remoteSyncedAt, appliedRemote: true })
       return {
         ok: true,
         size: remoteInfo.size,
@@ -1124,32 +1177,14 @@ async function syncWithMongo(mongoUrl) {
     const saved = await saveSnapshotExact(col, fileBuffer)
     saveCloudConfig({ mongoUrl: mongoUrl.trim(), lastSyncedAt: saved.syncedAt })
 
-    BrowserWindow.getAllWindows().forEach((win) => {
-      win.webContents.send('storage:updated', { key: 'projects' })
-      win.webContents.send('storage:updated', { key: 'accounts' })
-      win.webContents.send('storage:updated', { key: 'notes' })
-      win.webContents.send('storage:updated', { key: 'vault_profiles' })
-      win.webContents.send('storage:updated', { key: 'vault_current_profile' })
-      win.webContents.send('cloud:synced', {
-        lastSyncedAt: saved.syncedAt,
-        ok: true,
-        appliedRemote,
-        size: saved.size,
-        snapshotId: saved.docId,
-        snapshotNew: saved.isNew
-      })
-      if (appliedRemote) {
-        win.webContents.send('cloud:restored', { lastSyncedAt: saved.syncedAt, reload: true })
-      }
+    notifyCloudDataChanged({
+      lastSyncedAt: saved.syncedAt,
+      ok: true,
+      appliedRemote,
+      size: saved.size,
+      snapshotId: saved.docId,
+      snapshotNew: saved.isNew
     })
-
-    if (appliedRemote) {
-      setTimeout(() => {
-        BrowserWindow.getAllWindows().forEach((win) => {
-          if (!win.isDestroyed()) win.reload()
-        })
-      }, 400)
-    }
 
     return {
       ok: true,
